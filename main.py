@@ -1,37 +1,35 @@
 """CampusConnect Placement Predictor: a FastAPI service that serves a saved ML model."""
 import json
 import os
-import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+
 import joblib
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+
 from data import FEATURES
+
 
 # ---------- Settings (all come from environment variables) ----------
 MODELS_DIR = Path(__file__).parent / 'models'
-ACTIVE_VERSION = os.getenv('MODEL_VERSION', 'v1')      # the live model (champion)
-SHADOW_VERSION = os.getenv('SHADOW_VERSION', '')       # optional: model that is only logged
+ACTIVE_VERSION = os.getenv('MODEL_VERSION', 'v1')    # the live model (champion)
+SHADOW_VERSION = os.getenv('SHADOW_VERSION', '')     # optional: model that is only logged
 LOG_FILE = Path(os.getenv('PREDICTION_LOG', 'predictions.jsonl'))
 DEFAULT_ORIGINS = 'http://localhost:5173,http://localhost:8080'
 CORS_ORIGINS = [o.strip() for o in os.getenv('CORS_ORIGINS', DEFAULT_ORIGINS).split(',')]
-API_KEY = os.getenv('API_KEY', 'dev-key')
-
-state = {}                  # holds the loaded models
-log_lock = threading.Lock() # so two requests never write to the log at the same time
-stats = {'requests': 0, 'total_latency_ms': 0.0}
 
 
-def require_api_key(x_api_key: str = Header(default='')):
-    if not secrets.compare_digest(x_api_key, API_KEY):
-        raise HTTPException(status_code=401, detail='Invalid or missing API key')
+state = {}                      # holds the loaded models
+log_lock = threading.Lock()     # so two requests never write to the log at the same time
+
+
 
 
 def load_model(version):
@@ -41,6 +39,8 @@ def load_model(version):
     model = joblib.load(folder / 'model.joblib')
     meta = json.loads((folder / 'meta.json').read_text())
     return model, meta
+
+
 
 
 @asynccontextmanager
@@ -53,7 +53,10 @@ async def lifespan(app: FastAPI):
     state.clear()
 
 
+
+
 app = FastAPI(title='CampusConnect Placement Predictor', version='1.0', lifespan=lifespan)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -63,12 +66,15 @@ app.add_middleware(
 )
 
 
+
+
 # ---------- Request and response shapes (validated by Pydantic) ----------
 class StudentFeatures(BaseModel):
     cgpa: float = Field(ge=0, le=10)
     internships: int = Field(ge=0, le=10)
     projects: int = Field(ge=0, le=20)
     coding_score: float = Field(ge=0, le=100)
+
 
     model_config = {
         'json_schema_extra': {
@@ -77,14 +83,20 @@ class StudentFeatures(BaseModel):
     }
 
 
+
+
 class Prediction(BaseModel):
     placed_probability: float
     label: str
     model_version: str
 
 
+
+
 class BatchRequest(BaseModel):
     students: list[StudentFeatures] = Field(min_length=1, max_length=1000)
+
+
 
 
 class BatchPrediction(BaseModel):
@@ -93,13 +105,19 @@ class BatchPrediction(BaseModel):
     predictions: list[Prediction]
 
 
+
+
 # ---------- Helpers ----------
 def to_row(student: StudentFeatures):
     return [getattr(student, name) for name in FEATURES]
 
 
+
+
 def label_for(prob: float) -> str:
     return 'likely' if prob >= 0.5 else 'unlikely'
+
+
 
 
 def score(rows):
@@ -108,13 +126,16 @@ def score(rows):
     probs = state['model'].predict_proba(rows)[:, 1]
     latency_ms = (time.perf_counter() - started) * 1000
 
+
     shadow_probs = None
     if 'shadow_model' in state:
         try:
             shadow_probs = state['shadow_model'].predict_proba(rows)[:, 1]
         except Exception:
-            shadow_probs = None  # a broken shadow model must NEVER affect real users
+            shadow_probs = None   # a broken shadow model must NEVER affect real users
     return probs, shadow_probs, latency_ms
+
+
 
 
 def log_predictions(rows, probs, shadow_probs, latency_ms):
@@ -140,10 +161,14 @@ def log_predictions(rows, probs, shadow_probs, latency_ms):
             f.write('\n'.join(lines) + '\n')
 
 
+
+
 # ---------- Endpoints ----------
 @app.get('/health')
 def health():
     return {'status': 'ok', 'model_version': state['meta']['version']}
+
+
 
 
 @app.get('/model-info')
@@ -154,16 +179,15 @@ def model_info():
     return info
 
 
+
+
 # Plain "def", not "async def": model.predict is CPU-heavy, and FastAPI runs a
 # normal def endpoint in a worker thread, so one slow prediction cannot freeze the server.
-@app.post('/predict', response_model=Prediction, dependencies=[Depends(require_api_key)])
+@app.post('/predict', response_model=Prediction)
 def predict(student: StudentFeatures):
     rows = [to_row(student)]
     probs, shadow_probs, latency_ms = score(rows)
     log_predictions(rows, probs, shadow_probs, latency_ms)
-    with log_lock:
-        stats['requests'] += 1
-        stats['total_latency_ms'] += latency_ms
     prob = float(probs[0])
     return Prediction(
         placed_probability=round(prob, 4),
@@ -172,10 +196,12 @@ def predict(student: StudentFeatures):
     )
 
 
+
+
 @app.post('/predict/batch', response_model=BatchPrediction)
 def predict_batch(request: BatchRequest):
     rows = [to_row(s) for s in request.students]
-    probs, shadow_probs, latency_ms = score(rows)  # ONE model call for all rows
+    probs, shadow_probs, latency_ms = score(rows)   # ONE model call for all rows
     log_predictions(rows, probs, shadow_probs, latency_ms)
     version = state['meta']['version']
     return BatchPrediction(
@@ -190,10 +216,3 @@ def predict_batch(request: BatchRequest):
             for p in probs
         ],
     )
-
-
-@app.get('/stats')
-def get_stats():
-    n = stats['requests']
-    avg = round(stats['total_latency_ms'] / n, 2) if n else 0
-    return {'requests': n, 'average_latency_ms': avg}
